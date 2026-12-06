@@ -3024,7 +3024,8 @@ func runSyncCmd(args []string, noUpgradeCheck bool) {
 	// Skipped entirely under -d --json: checkForUpdates can print a prompt
 	// and read stdin, which would break the "exactly one JSON line on
 	// stdout" contract.
-	if !noUpgradeCheck && !(daemon && daemonJSON) && !isRunningInDevelopment() {
+	upgradeChecksEnabled = !noUpgradeCheck && !isRunningInDevelopment()
+	if upgradeChecksEnabled && !(daemon && daemonJSON) {
 		checkForUpdates()
 	}
 	apiURL := resolveAPIURL()
@@ -3515,6 +3516,9 @@ func runSyncLoop(setup *syncSetup, remoteControl, background bool) (detach bool,
 
 	if interactive {
 		model := newSyncTUIModel(Version, folder, cancel, &detachRequested, togglePause)
+		if upgradeChecksEnabled {
+			model.setUpdateCheck(getRemoteVersion)
+		}
 		if remoteControl {
 			model.setRemoteControl(agentRoots)
 			model.setRCAccessToggle(rcAccessToggle(cfg, agent))

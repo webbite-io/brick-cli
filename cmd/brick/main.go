@@ -214,6 +214,11 @@ func getRemoteVersion() (string, error) {
 	return strings.TrimPrefix(release.TagName, "v"), nil
 }
 
+// upgradeChecksEnabled is set by the sync, rc and restart commands when
+// looking for new releases is allowed (no --no-upgrade-check, not a
+// development build); the TUI then keeps looking while it runs.
+var upgradeChecksEnabled bool
+
 // checkForUpdates checks if a new version is available and prompts the user to install it.
 func checkForUpdates() {
 	remoteVersion, err := getRemoteVersion()
@@ -404,7 +409,8 @@ func runRestartCmd(noUpgradeCheck bool) {
 		return
 	}
 
-	if !noUpgradeCheck && !isRunningInDevelopment() {
+	upgradeChecksEnabled = !noUpgradeCheck && !isRunningInDevelopment()
+	if upgradeChecksEnabled {
 		checkForUpdates()
 	}
 	apiURL := resolveAPIURL()

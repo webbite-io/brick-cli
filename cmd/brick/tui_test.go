@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 func TestLogRingEvictsOldest(t *testing.T) {
@@ -433,5 +435,70 @@ func TestToggleRCAccessShortcut(t *testing.T) {
 		if m.rcAccess != want {
 			t.Errorf("after R: rcAccess = %q, want %q", m.rcAccess, want)
 		}
+	}
+}
+
+func TestUpdateCheckShowsNoticeForNewVersion(t *testing.T) {
+	m := newSyncTUIModel("1.2.3", "/sync/folder", func() {}, new(atomic.Bool), func() {})
+	m.width, m.height = 120, 24
+	if m.Init() != nil {
+		t.Fatal("Init() without an update check should schedule nothing")
+	}
+
+	remote, remoteErr := "1.2.3", error(nil)
+	m.setUpdateCheck(func() (string, error) { return remote, remoteErr })
+	if m.Init() == nil {
+		t.Fatal("Init() with an update check should schedule the first poll")
+	}
+
+	// poll runs one tick the way the Bubble Tea runtime would, returning
+	// whether another poll was scheduled afterwards.
+	poll := func() bool {
+		_, cmd := m.Update(updateCheckTickMsg{})
+		if cmd == nil {
+			t.Fatal("a tick should start a check")
+		}
+		_, next := m.Update(cmd())
+		return next != nil
+	}
+
+	if !poll() || strings.Contains(m.topRow(), "New version") {
+		t.Fatalf("same version: topRow() = %q, want no notice and another poll scheduled", m.topRow())
+	}
+	remote, remoteErr = "", errors.New("offline")
+	if !poll() || strings.Contains(m.topRow(), "New version") {
+		t.Fatalf("failed check: topRow() = %q, want no notice and another poll scheduled", m.topRow())
+	}
+	remote, remoteErr = "1.3.0", nil
+	if poll() {
+		t.Error("polling should stop once a new version is known")
+	}
+	m.setRemoteControl([]agentRoot{{path: "/a"}})
+	row := m.topRow()
+	if !strings.Contains(row, "⚡ Remote Control On (R/W) · 🔥 New version available - restart!") {
+		t.Errorf("topRow() = %q, want the full notice to the right of the remote control notice", row)
+	}
+	if strings.Contains(row, "\n") || lipgloss.Width(row) > m.width {
+		t.Errorf("topRow() = %q, want a single line within %d columns", row, m.width)
+	}
+}
+
+func TestTopRowTruncatesUpdateNotice(t *testing.T) {
+	m := newSyncTUIModel("1.2.3", "/sync/folder", func() {}, new(atomic.Bool), func() {})
+	m.setRemoteControl([]agentRoot{{path: "/a"}})
+	m.updateAvailable = true
+
+	for width := 20; width <= 100; width++ {
+		m.width = width
+		row := m.topRow()
+		if w := lipgloss.Width(row); w > width && strings.Contains(row, "🔥") {
+			t.Errorf("width %d: topRow() = %q is %d columns wide", width, row, w)
+		}
+	}
+
+	m.width = 75
+	row := m.topRow()
+	if !strings.Contains(row, "🔥 New version") || !strings.Contains(row, "…") || strings.Contains(row, "restart!") {
+		t.Errorf("topRow() at width 75 = %q, want the notice cut short with an ellipsis", row)
 	}
 }

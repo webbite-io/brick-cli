@@ -34,7 +34,8 @@ func runRCCmd(args []string, noUpgradeCheck bool) {
 		os.Exit(1)
 	}
 
-	if !noUpgradeCheck && !isRunningInDevelopment() {
+	upgradeChecksEnabled = !noUpgradeCheck && !isRunningInDevelopment()
+	if upgradeChecksEnabled {
 		checkForUpdates()
 	}
 	apiURL := resolveAPIURL()
@@ -143,6 +144,9 @@ func runRemoteControlLoop(cfg *Config, sc *storageClient) error {
 
 	if interactive {
 		model := newRCTUIModel(Version, cancel)
+		if upgradeChecksEnabled {
+			model.setUpdateCheck(getRemoteVersion)
+		}
 		model.setRemoteControl(agentRoots)
 		model.setRCAccessToggle(rcAccessToggle(cfg, agent))
 		prog = tea.NewProgram(model, tea.WithAltScreen())

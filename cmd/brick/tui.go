@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -206,6 +207,12 @@ type syncTUIModel struct {
 	// there's no single root to toggle, and the shortcut isn't offered.
 	toggleRCAccess func() (readOnly bool, err error)
 
+	// checkVersion, when set (see setUpdateCheck), is polled every
+	// updateCheckInterval for the latest released version; once that differs
+	// from version, updateAvailable is set and topRow shows a restart notice.
+	checkVersion    func() (string, error)
+	updateAvailable bool
+
 	// rcOnly is set for `brick rc`, which runs no sync: the Detach and
 	// Pause shortcuts are neither offered nor handled.
 	rcOnly bool
@@ -277,7 +284,36 @@ type rcAccessMsg struct {
 	err      error
 }
 
-func (m *syncTUIModel) Init() tea.Cmd { return nil }
+// updateCheckInterval is how often a running TUI looks for a new release.
+const updateCheckInterval = 30 * time.Minute
+
+// updateCheckTickMsg says it's time to look for a new release;
+// updateCheckMsg carries what that found, or the error that kept it from
+// finding out.
+type updateCheckTickMsg struct{}
+
+type updateCheckMsg struct {
+	version string
+	err     error
+}
+
+// setUpdateCheck makes the TUI poll check (getRemoteVersion in production)
+// for a new release every updateCheckInterval. The first poll comes one
+// interval in, as startup has already run checkForUpdates.
+func (m *syncTUIModel) setUpdateCheck(check func() (string, error)) {
+	m.checkVersion = check
+}
+
+func scheduleUpdateCheck() tea.Cmd {
+	return tea.Tick(updateCheckInterval, func(time.Time) tea.Msg { return updateCheckTickMsg{} })
+}
+
+func (m *syncTUIModel) Init() tea.Cmd {
+	if m.checkVersion == nil {
+		return nil
+	}
+	return scheduleUpdateCheck()
+}
 
 func (m *syncTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -308,6 +344,24 @@ func (m *syncTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case quotaMsg:
 		m.quota = msg.q
 		return m, nil
+
+	case updateCheckTickMsg:
+		check := m.checkVersion
+		if check == nil {
+			return m, nil
+		}
+		return m, func() tea.Msg {
+			v, err := check()
+			return updateCheckMsg{version: v, err: err}
+		}
+
+	case updateCheckMsg:
+		// Same test as checkForUpdates: any release other than this one.
+		if msg.err == nil && msg.version != "" && msg.version != m.version {
+			m.updateAvailable = true
+			return m, nil // nothing more to learn until the restart
+		}
+		return m, scheduleUpdateCheck()
 
 	case rcAccessMsg:
 		if msg.err != nil {
@@ -536,9 +590,11 @@ func (m *syncTUIModel) View() string {
 }
 
 // topRow renders "Webbite Brick CLI vX.Y.Z" on the left, followed by the
-// remote control and paused notices when they apply, and the synced folder
-// on the right, ellipsizing the folder from the left (keeping its more
-// identifying tail) if the two don't both fit.
+// remote control, paused and new version notices when they apply, and the
+// synced folder on the right, ellipsizing the folder from the left (keeping
+// its more identifying tail) if the two don't both fit. The new version
+// notice comes last on the left and is itself cut short when the row is too
+// narrow for it.
 func (m *syncTUIModel) topRow() string {
 	title := "Webbite Brick CLI"
 	left := fmt.Sprintf("%s v%s", title, m.version)
@@ -550,6 +606,13 @@ func (m *syncTUIModel) topRow() string {
 	}
 	if m.paused {
 		left += pausedNoticePlain
+	}
+	update := ""
+	if m.updateAvailable {
+		update = ellipsizeRight(updateNoticePlain, m.width-lipgloss.Width(left)-lipgloss.Width(noticeSeparator))
+	}
+	if update != "" {
+		left += noticeSeparator + update
 	}
 	budget := m.width - lipgloss.Width(left) - 1
 	if budget < 0 {
@@ -575,7 +638,32 @@ func (m *syncTUIModel) topRow() string {
 	if m.paused {
 		styledLeft += " · " + lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("208")).Render("⚠️ Syncing is paused")
 	}
+	if update != "" {
+		styledLeft += noticeSeparator + lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")).Render(update)
+	}
 	return styledLeft + strings.Repeat(" ", gap) + right
+}
+
+// noticeSeparator goes between the notices on topRow's left side.
+const noticeSeparator = " · "
+
+// updateNoticePlain is the new version notice, before topRow colours it red.
+const updateNoticePlain = "🔥 New version available - restart!"
+
+// ellipsizeRight clips s to width columns, keeping its start and ending it
+// with an ellipsis when it's too wide.
+func ellipsizeRight(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= width {
+		return s
+	}
+	r := []rune(s)
+	for len(r) > 0 && lipgloss.Width(string(r))+1 > width {
+		r = r[:len(r)-1]
+	}
+	return strings.TrimRight(string(r), " ") + "…"
 }
 
 // pausedNoticePlain is the unstyled form of the paused notice appended to
