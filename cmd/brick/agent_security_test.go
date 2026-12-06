@@ -462,7 +462,7 @@ func TestStorageClientEscapesIDs(t *testing.T) {
 	want := []string{
 		"/v1/accounts/acct-1/nodes/..%2F..%2Fother%3Fx=1?",
 		"/v1/accounts/acct-1/files/..%2F..%2Fother%3Fx=1?",
-		"/v1/accounts/acct-1/nodes/..%2F..%2Fother%3Fx=1/children?limit=200&offset=0",
+		"/v1/accounts/acct-1/nodes/..%2F..%2Fother%3Fx=1/children?limit=200&offset=0&showHidden=true",
 	}
 	if !slices.Equal(paths, want) {
 		t.Errorf("requested %q, want %q", paths, want)

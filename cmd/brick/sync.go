@@ -158,7 +158,9 @@ func (sc *storageClient) listChildren(ctx context.Context, parentID string) ([]s
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		path := fmt.Sprintf("/nodes/%s/children?limit=%d&offset=%d", url.PathEscape(parentID), limit, offset)
+		// showHidden=true: without it the API follows the user's showHiddenFiles
+		// setting, and a sync must see dot-files and dot-folders regardless.
+		path := fmt.Sprintf("/nodes/%s/children?limit=%d&offset=%d&showHidden=true", url.PathEscape(parentID), limit, offset)
 		resp, err := sc.request(ctx, "GET", path, nil, nil)
 		if err != nil {
 			return nil, err
