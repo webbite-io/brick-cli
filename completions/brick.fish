@@ -46,6 +46,9 @@ complete -c brick -n '__fish_use_subcommand' -a upload \
 complete -c brick -n '__fish_use_subcommand' -a download \
     -d 'Download a remote file or folder'
 
+complete -c brick -n '__fish_use_subcommand' -a open \
+    -d "Open a synced document's link in the browser"
+
 # ── sync ─────────────────────────────────────────────────────────────────────
 complete -c brick -n '__fish_seen_subcommand_from sync' -s d -l daemon \
     -d 'Detach into the background once logged in and the Storage API is reachable'
@@ -91,3 +94,6 @@ complete -c brick -n '__fish_seen_subcommand_from download' -s r -l recursive \
 
 complete -c brick -n '__fish_seen_subcommand_from download' -s s -l silent \
     -d 'Suppress all output except errors'
+
+# ── open ─────────────────────────────────────────────────────────────────────
+complete -c brick -n '__fish_seen_subcommand_from open' -F

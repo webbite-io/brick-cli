@@ -23,6 +23,7 @@ _brick() {
         'rc:Handle remote control requests and log them, without syncing'
         'upload:Upload a local file or folder'
         'download:Download a remote file or folder'
+        "open:Open a synced document's link in the browser"
     )
 
     _arguments -C \
@@ -73,6 +74,9 @@ _brick() {
                         '2:target directory:_files -/'
                     )
                     _arguments -s $download_flags
+                    ;;
+                open)
+                    _arguments '1:document link file:_files'
                     ;;
             esac
             ;;

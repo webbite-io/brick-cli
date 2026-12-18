@@ -434,8 +434,8 @@ func (sc *storageClient) walkRemoteTree(ctx context.Context, rootID string) (fil
 			return nil, 0, err
 		}
 		for _, ch := range children {
-			if ch.IsDeleted {
-				continue
+			if ch.IsDeleted || ch.isPackage() {
+				continue // a package's contents belong to its app, not to a download
 			}
 			childRel := ch.Name
 			if cur.rel != "" {

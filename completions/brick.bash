@@ -13,7 +13,7 @@ _brick() {
         --no-upgrade-check
         --setup-and-exit
     )
-    local commands=(login switch-accounts whoami restart uninstall sync rc upload download)
+    local commands=(login switch-accounts whoami restart uninstall sync rc upload download open)
 
     # Find the subcommand word, if any: the first word (after the program
     # name) that isn't itself a flag. Global flags must precede it, so any
@@ -71,6 +71,9 @@ _brick() {
             else
                 _filedir -d
             fi
+            ;;
+        open)
+            _filedir
             ;;
         login|switch-accounts|whoami|restart|uninstall)
             # These take no flags or arguments.

@@ -160,6 +160,19 @@ Print the folders currently excluded from sync for the active account.
 Report what a real sync would do right now \(em every file that would be
 uploaded, downloaded, or otherwise changed \(em without transferring,
 deleting, or writing anything.
+.PP
+Documents that an app keeps in Brick (such as Webbite Write documents) sync
+as small link files named after the document, for example
+.IR Report.wdoc ,
+which hold only which document they are; the document itself never leaves
+Brick. Moving, renaming, copying or deleting a link file moves, renames,
+copies or trashes the document in Brick, and a link moved back in after it
+was deleted restores the document from the trash. A link file is never
+uploaded as a file, and editing one has no effect. A kind of document the
+client doesn't know yet gets the extension
+.IR .webbite ,
+renamed locally once its own is known. Open a link with
+.BR "brick open" .
 .SS "rc \fR[\fIoptions\fR]"
 Start the same log view as
 .B "brick sync"
@@ -205,7 +218,10 @@ already exist. An existing local file with the same name is overwritten.
 .TP
 .BR \-r ", " \-\-recursive
 Required when the source is a folder; without it brick does nothing and
-exits non\-zero rather than guessing the whole tree was intended.
+exits non\-zero rather than guessing the whole tree was intended. Documents
+in the folder (see
+.BR sync )
+are skipped.
 .TP
 .BR \-s ", " \-\-silent
 Suppress the pre\-flight summary, per\-file progress bars, and final summary
@@ -218,6 +234,10 @@ and
 continue past a per\-file error during a recursive transfer rather than
 aborting; every failure is listed at the end, and the process exits non\-zero
 if any occurred.
+.SS "open \fIfile\fR"
+Open the document a synced link file (such as
+.IR Report.wdoc )
+names, in the default browser.
 .SH EXAMPLES
 .TP
 Log in to a Webbite account:

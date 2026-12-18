@@ -103,6 +103,10 @@ func (dr *downloadResolver) addNode(id string) error {
 		dr.skip(node.Name, "not_found", "The node is in the trash.")
 		return nil
 	}
+	if node.isPackage() {
+		dr.skipPackage(*node, "")
+		return nil
+	}
 	switch node.NodeType {
 	case "file":
 		return dr.addNodeFile(*node, "")
@@ -167,6 +171,10 @@ func (dr *downloadResolver) addTree(folder storageNode) error {
 				if ch.IsDeleted {
 					continue
 				}
+				if ch.isPackage() {
+					dr.skipPackage(ch, cur.dir)
+					continue
+				}
 				switch ch.NodeType {
 				case "folder":
 					if !validLocalName(ch.Name) {
@@ -183,6 +191,18 @@ func (dr *downloadResolver) addTree(folder storageNode) error {
 		}
 	}
 	return nil
+}
+
+// skipPackage reports package node (in dir) as skipped: a package is one
+// document whose contents belong to its app, so it is never walked into nor
+// downloaded here. The message names its kind and where it opens.
+func (dr *downloadResolver) skipPackage(node storageNode, dir string) {
+	noun := packageKindsFor(dr.sc).noun(node.PackageKind)
+	msg := fmt.Sprintf("It is a %s (%s), which opens in its app", noun, node.PackageKind)
+	if node.AppURL != "" {
+		msg += " at " + node.AppURL
+	}
+	dr.skip(path.Join(dir, node.Name), "package", msg+".")
 }
 
 func (dr *downloadResolver) addNodeFile(node storageNode, dir string) error {

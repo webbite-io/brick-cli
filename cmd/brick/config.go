@@ -337,5 +337,6 @@ func printHelp() {
 	fmt.Printf("    -r, --recursive             Required to download a folder\n")
 	fmt.Printf("    -s, --silent                Suppress all output except errors\n")
 	fmt.Printf("\n%sOther:%s\n\n", ansiPurple, ansiReset)
+	fmt.Printf("  open <file>                   Open a synced document's link (e.g. Report.wdoc) in the browser\n")
 	fmt.Printf("  uninstall                     Uninstall brick\n")
 }

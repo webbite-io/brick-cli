@@ -60,7 +60,26 @@ type storageNode struct {
 	// any extra request: the node fetched from GET /children already carries
 	// its own hash, so there's nothing left to ask the server.
 	ContentMD5 string `json:"contentMd5,omitempty"`
+	// PackageKind is set on a package: a folder an app owns as one document
+	// ("writer.doc" is a Webbite Write document). Sync shows one as a pointer
+	// file and never walks into it (see sync_packages.go). AppURL opens it in
+	// its app. PackageID is set on a node inside a package, at any depth.
+	PackageKind string `json:"packageKind,omitempty"`
+	AppURL      string `json:"appUrl,omitempty"`
+	PackageID   string `json:"packageId,omitempty"`
+
+	// Set only on the sync engine's virtual pointer entries in its remote
+	// tree (see packageEntry): the package's own title and folder path, and
+	// the pointer file's canonical content.
+	pkgTitle     string
+	pkgFolderRel string
+	pointer      string
 }
+
+// isPackage reports whether n is a package (of any kind). Client code
+// compares packageKind only to empty: everything that differs between kinds
+// comes from the package-kind registry.
+func (n *storageNode) isPackage() bool { return n.PackageKind != "" }
 
 type storageNodeList struct {
 	Data  []storageNode `json:"data"`
@@ -160,7 +179,10 @@ func (sc *storageClient) listChildren(ctx context.Context, parentID string) ([]s
 		}
 		// showHidden=true: without it the API follows the user's showHiddenFiles
 		// setting, and a sync must see dot-files and dot-folders regardless.
-		path := fmt.Sprintf("/nodes/%s/children?limit=%d&offset=%d&showHidden=true", url.PathEscape(parentID), limit, offset)
+		// skipPackageContents=true: a package is one item to this client, so
+		// listing one (or a folder inside one) comes back empty rather than
+		// with the assets its app keeps there.
+		path := fmt.Sprintf("/nodes/%s/children?limit=%d&offset=%d&showHidden=true&skipPackageContents=true", url.PathEscape(parentID), limit, offset)
 		resp, err := sc.request(ctx, "GET", path, nil, nil)
 		if err != nil {
 			return nil, err
@@ -356,7 +378,7 @@ func (sc *storageClient) createFolder(ctx context.Context, parentID, name string
 			return nil, err
 		}
 		for _, ch := range children {
-			if ch.Name == name && ch.NodeType == "folder" && !ch.IsDeleted {
+			if ch.Name == name && ch.NodeType == "folder" && !ch.IsDeleted && !ch.isPackage() {
 				n := ch
 				return &n, nil
 			}
@@ -389,8 +411,8 @@ func (sc *storageClient) folderSummary(ctx context.Context, rootID string) (topF
 			return nil, 0, err
 		}
 		for _, ch := range children {
-			if ch.IsDeleted {
-				continue
+			if ch.IsDeleted || ch.isPackage() {
+				continue // a package is a document, never a folder to pick or walk
 			}
 			switch ch.NodeType {
 			case "folder":
@@ -536,6 +558,10 @@ type SyncEntry struct {
 	LocalHash  string    `json:"localHash"`
 	LocalSize  int64     `json:"localSize"`
 	SyncedAt   time.Time `json:"syncedAt"`
+	// PackageKind is set when the file is a package's pointer (NodeID is the
+	// package's), so a vanished pointer can be matched to one that appeared
+	// elsewhere — a move — rather than read as a delete.
+	PackageKind string `json:"packageKind,omitempty"`
 }
 
 type SyncState struct {
@@ -757,6 +783,19 @@ type syncEngine struct {
 	// path changed.
 	pendingMu    sync.Mutex
 	pendingLocal map[string]bool
+
+	// kinds is the account's package-kind registry (see packagekinds.go):
+	// which extension a package's pointer file gets, and what one is called.
+	// nil knows no kinds, and every package gets the fallback extension.
+	kinds *packageKinds
+	// rejectedPointers maps the rel path of a local pointer file this client
+	// won't act on (another account's package, or one that is gone) to its
+	// node id, so the refusal is reported once rather than on every pass.
+	// Guarded by e.mu.
+	rejectedPointers map[string]string
+	// dryRunPointerLabels is set only by `brick sync --dry-run`: what each
+	// new local pointer would do (see planDryRunPointers).
+	dryRunPointerLabels map[string]string
 }
 
 // controlInFlight describes the single file transfer in progress, if any.
@@ -1124,6 +1163,10 @@ func (e *syncEngine) buildRemoteTree(ctx context.Context) (files, folders map[st
 	folderID = map[string]string{"": e.rootID}
 
 	type item struct{ id, rel string }
+	// Packages are named only once the walk is done (see namePackages): the
+	// registry may need fetching first for a kind it doesn't list yet, and a
+	// pointer's name must not take one a real file or folder has.
+	var packages []walkedPackage
 	queue := []item{{e.rootID, ""}}
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -1143,6 +1186,11 @@ func (e *syncEngine) buildRemoteTree(ctx context.Context) (files, folders map[st
 			if cur.rel != "" {
 				rel = cur.rel + "/" + ch.Name
 			}
+			if ch.isPackage() {
+				// One item, never walked into: its contents belong to its app.
+				packages = append(packages, walkedPackage{parentRel: cur.rel, node: ch})
+				continue
+			}
 			switch ch.NodeType {
 			case "folder":
 				folders[rel] = ch
@@ -1153,6 +1201,7 @@ func (e *syncEngine) buildRemoteTree(ctx context.Context) (files, folders map[st
 			}
 		}
 	}
+	e.namePackages(ctx, packages, files, folders)
 	return files, folders, folderID, nil
 }
 
@@ -1243,13 +1292,33 @@ func (e *syncEngine) applyRemoteDelta(nodes []storageNode) (affectedFiles []stri
 				delete(e.remoteTreeFolders, rel)
 				delete(e.remoteTreeFolderID, rel)
 			}
-			if n.NodeType == "file" && removedRel != "" {
+			if (n.NodeType == "file" || n.isPackage()) && removedRel != "" {
 				affectedFiles = append(affectedFiles, removedRel)
 			}
 			continue
 		}
 		if rel == "" {
 			continue // no readable path on a live node shouldn't happen; skip rather than mis-file it at the root
+		}
+		if n.isPackage() {
+			// A package is cached as its pointer file, a virtual file entry;
+			// a rename or move is then a file move, mirrored locally by
+			// applyRemoteFileMoves.
+			pkg, vrel := e.packageEntry(parentOf(rel), n, oldRel, func(vrel string) bool {
+				if f, ok := e.remoteTreeFiles[vrel]; ok && f.ID != n.ID {
+					return true
+				}
+				_, isFolder := e.remoteTreeFolders[vrel]
+				return isFolder
+			})
+			if hadOld && oldRel != vrel {
+				delete(e.remoteTreeFiles, oldRel)
+				affectedFiles = append(affectedFiles, oldRel)
+			}
+			e.remoteTreeFiles[vrel] = pkg
+			e.remoteTreeIDToRel[n.ID] = vrel
+			affectedFiles = append(affectedFiles, vrel)
+			continue
 		}
 		switch n.NodeType {
 		case "folder":
@@ -1473,7 +1542,11 @@ func (e *syncEngine) applyRemoteFileMoves(remoteFiles map[string]storageNode, lo
 		entry.RemoteEtag = node.Etag
 		e.state.Entries[newRel] = entry
 		e.moved.Add(1)
-		log.Printf(syncLogPrefix+"→ Moved %s to %s", oldRel, newRel)
+		if node.isPackage() {
+			log.Printf(syncLogPrefix+"→ Moved %s %s to %s", e.kinds.noun(node.PackageKind), oldRel, newRel)
+		} else {
+			log.Printf(syncLogPrefix+"→ Moved %s to %s", oldRel, newRel)
+		}
 		e.publishActivity("move", newRel)
 	}
 }
@@ -1661,9 +1734,18 @@ func (e *syncEngine) reconcileAllImpl(ctx context.Context, forceFullWalk bool, c
 		// this.
 		var walkSeed int64
 		haveSeed := false
-		if !forceFullWalk && e.remoteTreeAsOf > 0 {
+		// A changed package-kind registry can rename pointers (a kind's
+		// extension), so it takes a walk to name every package afresh;
+		// applyRemoteFileMoves then renames the pointers locally, and nothing
+		// is sent to Brick.
+		kindsChanged := e.kinds.refreshIfStale(ctx)
+		if !forceFullWalk && !kindsChanged && e.remoteTreeAsOf > 0 {
 			deltaNodes, serverTime, tooMany, checkErr := e.sc.checkUpdatesDelta(ctx, e.remoteTreeAsOf)
-			if checkErr == nil && !tooMany {
+			if checkErr == nil && !tooMany && e.kinds.ensureKnown(ctx, packageKindsIn(deltaNodes)) {
+				// The delta met a kind the registry didn't list, and the
+				// registry changed: walk, as above.
+				walkSeed, haveSeed = serverTime, true
+			} else if checkErr == nil && !tooMany {
 				if len(deltaNodes) > 0 {
 					remoteAffected = e.applyRemoteDelta(deltaNodes)
 				}
@@ -1672,7 +1754,7 @@ func (e *syncEngine) reconcileAllImpl(ctx context.Context, forceFullWalk bool, c
 				remoteIncremental = true
 				return nil
 			}
-			if checkErr == nil && tooMany {
+			if checkErr == nil && tooMany && !haveSeed {
 				// Too big a backlog to patch safely -> a real walk is needed
 				// below, but this probe's serverTime still seeds the
 				// refreshed cache, sparing a second request just to ask the
@@ -1714,6 +1796,13 @@ func (e *syncEngine) reconcileAllImpl(ctx context.Context, forceFullWalk bool, c
 	}
 	if err != nil {
 		return err
+	}
+
+	// A client from before packages synced each package's assets as a local
+	// folder; clean that up before the local tree is read, so no pass mistakes
+	// the assets for files deleted on either side (see migratePackageFolders).
+	if _, changedDisk := e.migratePackageFolders(remoteFiles, e.localTreeFiles, false); changedDisk {
+		e.localTreeValid = false
 	}
 
 	var localFiles map[string]int64
@@ -1785,6 +1874,22 @@ func (e *syncEngine) reconcileAllImpl(ctx context.Context, forceFullWalk bool, c
 	//    that already agrees on the new paths.
 	e.applyRemoteFolderMoves(remoteFolders, localDirs, localFiles)
 	e.applyRemoteFileMoves(remoteFiles, localFiles)
+
+	// 0b. Act on pointer files that are new locally: a pointer moved, renamed
+	//     or copied moves, renames or copies its package in Brick (see
+	//     reconcileLocalPointers). Before pass 1, so a pointer carried along
+	//     with a folder moved locally moves its package out of the old folder
+	//     before that folder is trashed; and before pass 3, so a pointer that
+	//     moved is never read as one deleted. Scoped like pass 3 below.
+	scoped := remoteIncremental && localIncremental && wasConverged
+	var pointerCandidates []string
+	if scoped {
+		pointerCandidates = append([]string{}, localAffected...)
+	}
+	pointersFailed, err := e.reconcileLocalPointers(ctx, pointerCandidates, remoteFiles, localFiles, localDirs, remoteFolders, folderID)
+	if err != nil {
+		return err
+	}
 
 	// 1. Detect previously-synced folders that are now missing locally -> the
 	//    user deleted them -> push the removal to the server as a soft-delete
@@ -1881,7 +1986,7 @@ func (e *syncEngine) reconcileAllImpl(ctx context.Context, forceFullWalk bool, c
 	//    isn't true — exactly reconcileAll's behavior before this scoping
 	//    existed.
 	keys := map[string]struct{}{}
-	if remoteIncremental && localIncremental && wasConverged {
+	if scoped {
 		for _, rel := range remoteAffected {
 			keys[rel] = struct{}{}
 		}
@@ -1899,7 +2004,7 @@ func (e *syncEngine) reconcileAllImpl(ctx context.Context, forceFullWalk bool, c
 			keys[k] = struct{}{}
 		}
 	}
-	filesFailed := false
+	filesFailed := pointersFailed
 	for rel := range keys {
 		if err := e.checkInterrupted(ctx); err != nil {
 			return err
@@ -2247,6 +2352,9 @@ func dryRunClassify(e *syncEngine, rel string, remoteFiles map[string]storageNod
 	if isExcludedPath(rel, e.excludeDirs) {
 		return "", false
 	}
+	if label, ok, handled := e.dryRunPackageLabel(rel, remoteFiles, localFiles); handled {
+		return label, ok
+	}
 
 	abs := filepath.Join(e.folder, filepath.FromSlash(rel))
 	remoteNode, hasRemote := remoteFiles[rel]
@@ -2314,6 +2422,9 @@ func (e *syncEngine) reconcileFile(ctx context.Context, rel string, remoteFiles 
 	if isExcludedPath(rel, e.excludeDirs) {
 		return e.reconcileExcludedFile(rel, remoteFiles, localFiles)
 	}
+	if handled, err := e.reconcilePackageFile(ctx, rel, remoteFiles, localFiles, localDirs); handled {
+		return err
+	}
 
 	abs := filepath.Join(e.folder, filepath.FromSlash(rel))
 	remoteNode, hasRemote := remoteFiles[rel]
@@ -2348,6 +2459,12 @@ func (e *syncEngine) reconcileFile(ctx context.Context, rel string, remoteFiles 
 			return nil
 		}
 		// Local-only new file (or locally changed after a server delete) -> upload.
+		if e.isUnsyncablePointer(rel, localFiles) {
+			if hasEntry {
+				delete(e.state.Entries, rel)
+			}
+			return nil
+		}
 		return e.uploadNewFile(ctx, rel, remoteFolders, folderID)
 
 	case hasRemote && localExists:
@@ -2388,8 +2505,14 @@ func (e *syncEngine) reconcileFile(ctx context.Context, rel string, remoteFiles 
 			// Present on both sides with no prior sync history and not
 			// verified identical above: this is the pre-existing-folder
 			// conflict the onboarding wizard asked about.
+			if e.conflictMode != "device" && e.isUnsyncablePointer(rel, localFiles) {
+				return e.downloadFile(ctx, rel, remoteNode, localFiles, localDirs)
+			}
 			return e.applyFirstSyncConflict(ctx, rel, remoteNode, localFiles, localDirs, remoteFolders, folderID)
 		case localChanged && !remoteChanged:
+			if e.isUnsyncablePointer(rel, localFiles) {
+				return nil // Brick's copy stays; the pointer is reported and left alone
+			}
 			return e.replaceFile(ctx, rel, remoteNode.ID)
 		default:
 			// remote changed (with or without a local change) -> remote wins.
@@ -3265,14 +3388,18 @@ func runSyncDryRun(apiURL, storageURL string) error {
 		firstSync:    setup.isFirstSetup,
 		conflictMode: setup.conflictMode,
 		state:        loadSyncState(cfg.ActiveAccountID, folder),
+		kinds:        packageKindsFor(sc),
 	}
 
 	ctx := context.Background()
 
 	var remoteFiles map[string]storageNode
 	if err := runWithSpinner("Fetching folder tree from Brick...", func() error {
+		eng.kinds.refreshIfStale(ctx)
+		var remoteFolders map[string]storageNode
 		var buildErr error
-		remoteFiles, _, _, buildErr = eng.buildRemoteTree(ctx)
+		remoteFiles, remoteFolders, _, buildErr = eng.buildRemoteTree(ctx)
+		eng.remoteTreeIDToRel = buildRemoteIDIndex(remoteFiles, remoteFolders)
 		return buildErr
 	}); err != nil {
 		return fmt.Errorf("could not read remote files: %w", err)
@@ -3282,13 +3409,16 @@ func runSyncDryRun(apiURL, storageURL string) error {
 	// Same content-MD5 comparison the real sync would make, so a dry run
 	// reports the same skip decisions it would actually make.
 	var verifiedIdentical map[string]bool
+	var migrationNotes []string
 	if err := runWithSpinner("Comparing local files with folder tree...", func() error {
 		var buildErr error
 		localFiles, _, buildErr = eng.buildLocalTree()
 		if buildErr != nil {
 			return buildErr
 		}
+		migrationNotes, _ = eng.migratePackageFolders(remoteFiles, localFiles, true)
 		verifiedIdentical = eng.verifyUnsyncedFileMatches(remoteFiles, localFiles)
+		eng.planDryRunPointers(ctx, remoteFiles, localFiles)
 		return nil
 	}); err != nil {
 		return fmt.Errorf("could not read local files: %w", err)
@@ -3317,6 +3447,10 @@ func runSyncDryRun(apiURL, storageURL string) error {
 	// after its last line.
 	fmt.Println()
 	count := 0
+	for _, note := range migrationNotes {
+		count++
+		fmt.Println(note)
+	}
 	for _, rel := range rels {
 		label, ok := dryRunClassify(eng, rel, remoteFiles, localFiles, verifiedIdentical)
 		if !ok {
@@ -3420,6 +3554,7 @@ func runSyncLoop(setup *syncSetup, remoteControl, background bool) (detach bool,
 		conflictMode:    setup.conflictMode,
 		state:           loadSyncState(cfg.ActiveAccountID, folder),
 		recentlyWritten: map[string]time.Time{},
+		kinds:           packageKindsFor(sc),
 	}
 	eng.setState("starting")
 

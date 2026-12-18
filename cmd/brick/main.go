@@ -148,6 +148,10 @@ func main() {
 		runDownloadCmd(flag.Args()[1:])
 		os.Exit(0)
 
+	case "open":
+		runOpenCmd(flag.Args()[1:])
+		os.Exit(0)
+
 	default:
 		fmt.Fprintf(os.Stderr, "brick: unknown command %q\n\n", flag.Arg(0))
 		printHelp()
