@@ -999,6 +999,28 @@ func (e *syncEngine) markRecentlyWritten(abs string) {
 	e.recentMu.Unlock()
 }
 
+// isOwnEcho reports whether a watcher event is most likely the echo of a
+// file the engine itself just wrote (downloadFile, writePointer), which must
+// not be read back as a local edit. The engine's writes only ever create or
+// replace a file, so a remove or rename of a path that is now gone is the
+// user's, even within the recent-write window: dropping it would hide the
+// old name in a rename, and the new name alone would read as a copy (for a
+// package pointer, a second package, with the original trashed by the next
+// full pass). Costs one Lstat, and only for such events on a recently
+// written path; a replace-in-place echo (kqueue and Windows report the
+// replaced target as removed) still finds the file and stays suppressed.
+func (e *syncEngine) isOwnEcho(ev fsnotify.Event) bool {
+	if !e.isRecentlyWritten(ev.Name) {
+		return false
+	}
+	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
+		if _, err := os.Lstat(ev.Name); errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *syncEngine) isRecentlyWritten(abs string) bool {
 	e.recentMu.Lock()
 	defer e.recentMu.Unlock()
@@ -3901,7 +3923,7 @@ func runSyncLoop(setup *syncSetup, remoteControl, background bool) (detach bool,
 						return
 					}
 					rel := filepath.ToSlash(mustRel(folder, ev.Name))
-					if isIgnoredPath(rel) || eng.isRecentlyWritten(ev.Name) {
+					if isIgnoredPath(rel) || eng.isOwnEcho(ev) {
 						continue
 					}
 					eng.markLocalChange(rel)
